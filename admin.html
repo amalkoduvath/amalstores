@@ -12,6 +12,7 @@
   <!-- Supabase Cloud DB Client (Optional Remote Sync) -->
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <script src="store.js"></script>
+  <script src="api.js"></script>
   <style>
     :root {
       --bg-space: #090d16;
@@ -364,6 +365,11 @@
       </div>
     </header>
 
+    <!-- Non-Blocking Cloud Warmup Banner -->
+    <div id="serverWarmupBanner" class="hidden transition-all duration-300 w-full bg-gradient-to-r from-cyan-950/95 via-slate-900/95 to-cyan-950/95 border-b border-cyan-500/40 px-4 py-2 text-center text-xs text-cyan-300 font-medium flex items-center justify-center gap-2 shadow-sm z-30">
+      <svg class="animate-spin h-3.5 w-3.5 text-cyan-400" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8H4z"></path></svg>
+      <span id="serverWarmupText">Connecting to server... (waking up cloud backend)</span>
+    </div>
 
     <!-- Main Body Container -->
     <main class="max-w-7xl mx-auto px-4 py-5 space-y-6">
@@ -1875,34 +1881,81 @@
         btnElement.innerHTML = '<span class="inline-flex items-center gap-1.5"><svg class="animate-spin h-3.5 w-3.5" viewBox="0 0 24 24" fill="none"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"/><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8H4z"/></svg><span>Updating…</span></span>';
       }
 
-      // Optimistic local update for instant visual feedback
-      if (window.AURA_DB) {
-        try { AURA_DB.updateOrderStatus(orderId, nextStatus); } catch (_) {}
+      // 1. Resolve MongoDB _id and target ID correctly
+      let targetId = typeof orderId === 'object' && orderId !== null ? (orderId._id || orderId.orderId || orderId.id) : orderId;
+      let mongoId = null;
+
+      const ordersList = Array.isArray(cachedApiOrders) ? cachedApiOrders : (window.AURA_DB ? window.AURA_DB.getOrders() : []);
+      const matchedOrder = ordersList.find(o => o._id === targetId || o.orderId === targetId || o.id === targetId);
+
+      if (matchedOrder && matchedOrder._id && /^[0-9a-fA-F]{24}$/.test(String(matchedOrder._id))) {
+        mongoId = String(matchedOrder._id);
+        targetId = mongoId; // Prioritize MongoDB _id for backend route resolution
+      } else if (typeof targetId === 'string' && /^[0-9a-fA-F]{24}$/.test(targetId)) {
+        mongoId = targetId;
       }
 
-      // Race the fetch against a 6-second timeout so the button never freezes
-      const apiBase = window.API_BASE_URL || 'http://localhost:5000/api';
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 6000);
+      // 2. Optimistic local update for instant visual feedback
+      if (window.AURA_DB) {
+        try { AURA_DB.updateOrderStatus(targetId, nextStatus); } catch (_) {}
+      }
 
-      fetch(`${apiBase}/orders/${orderId}`, {
+      const payload = {
+        status: nextStatus,
+        _id: mongoId || undefined,
+        id: targetId,
+        orderId: matchedOrder?.orderId || (!mongoId ? targetId : undefined)
+      };
+
+      // 3. API Base URL with fallback to direct Render backend if relative 404
+      const apiBase = (typeof getApiBaseUrl === 'function' ? getApiBaseUrl() : (window.API_BASE_URL || '/api'));
+      const liveBackend = window.LIVE_BACKEND_URL || 'https://amalstores.onrender.com/api';
+      const patchPath = `/orders/${encodeURIComponent(targetId)}`;
+
+      const controller = new AbortController();
+      let slowTimer = setTimeout(() => {
+        if (typeof showServerWarmupBanner === 'function') {
+          showServerWarmupBanner(true, 'Connecting to server... (waking cloud backend)');
+        }
+      }, 2500);
+      const hardTimeout = setTimeout(() => controller.abort(), 8000);
+
+      fetch(`${apiBase}${patchPath}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ status: nextStatus }),
+        body: JSON.stringify(payload),
         signal: controller.signal
       })
-      .then(res => {
-        clearTimeout(timeout);
+      .then(async res => {
+        clearTimeout(slowTimer);
+        clearTimeout(hardTimeout);
+        if (typeof showServerWarmupBanner === 'function') showServerWarmupBanner(false);
+
+        // If relative /api returned 404 or failed on live site, retry direct Render backend
+        if ((res.status === 404 || !res.ok) && apiBase === '/api') {
+          try {
+            console.warn(`[Admin] Retrying PATCH on direct backend: ${liveBackend}${patchPath}`);
+            const fbRes = await fetch(`${liveBackend}${patchPath}`, {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(payload)
+            });
+            if (fbRes.ok) res = fbRes;
+          } catch (_) {}
+        }
+
         if (res.ok) {
           showToast(`${nextStatus} ✓`, 'success');
         } else {
-          showToast(`Sync issue (HTTP ${res.status}) – local state updated`, 'info');
+          showToast(`Updated locally (sync: ${res.status})`, 'info');
         }
       })
       .catch(err => {
-        clearTimeout(timeout);
+        clearTimeout(slowTimer);
+        clearTimeout(hardTimeout);
+        if (typeof showServerWarmupBanner === 'function') showServerWarmupBanner(false);
         if (err.name === 'AbortError') {
-          showToast('Request timed out – status saved locally', 'info');
+          showToast('Server slow – status saved locally', 'info');
         } else {
           console.warn('[Admin] Backend PATCH failed:', err);
           showToast('Offline – status saved locally', 'info');

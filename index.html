@@ -12,6 +12,7 @@
   <!-- Supabase Cloud DB Client -->
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <script src="store.js"></script>
+  <script src="api.js"></script>
   <style>
     :root {
       --bg:          #F8FAFC;
@@ -825,6 +826,12 @@
     </button>
   </header>
 
+  <!-- Non-Blocking Cloud Warmup Banner -->
+  <div id="serverWarmupBanner" style="display:none;grid-column:1/-1;width:100%;background:#0F172A;border-bottom:1px solid rgba(16,185,129,0.3);padding:6px 14px;text-align:center;font-size:11px;color:#10B981;font-weight:600;align-items:center;justify-content:center;gap:8px;z-index:50;">
+    <span style="display:inline-block;width:6px;height:6px;border-radius:50%;background:#10B981;animation:ping 1s infinite;"></span>
+    <span id="serverWarmupText">Connecting to server... (loading live catalog)</span>
+  </div>
+
   <!-- ── SIDEBAR ────────────────────────────────────────── -->
   <nav id="sidebar">
     <div class="nav-section-label">Navigation</div>
@@ -1464,20 +1471,54 @@ const IMG_FALLBACK = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/sv
 // Auto-detects localhost vs Vercel deployment.
 // Do NOT redeclare with const — store.js already declared it.
 var _API = window.API_BASE_URL || 'http://localhost:5000/api';
-  async function fetchProductsFromBackend() {
-    try {
-      const res = await fetch(`${_API}/products`);
-      if (!res.ok) return null;
-      const json = await res.json();
-      if (json && json.success && Array.isArray(json.data) && json.data.length > 0) {
-        console.log(`[FreshCart API] Dynamically loaded ${json.data.length} products from ${_API}/products (${json.source})`);
-        return json.data;
-      }
-    } catch (err) {
-      console.warn('[FreshCart API] Backend not reachable, using offline catalog:', err.message);
-    }
-    return null;
+
+function showServerWarmupBanner(show, msg) {
+  const banner = document.getElementById('serverWarmupBanner');
+  const text = document.getElementById('serverWarmupText');
+  if (!banner) return;
+  if (show) {
+    if (text && msg) text.textContent = msg;
+    banner.style.display = 'flex';
+  } else {
+    banner.style.display = 'none';
   }
+}
+
+async function fetchProductsFromBackend() {
+  const apiBase = window.API_BASE_URL || _API;
+  const controller = new AbortController();
+  const slowTimer = setTimeout(() => {
+    showServerWarmupBanner(true, 'Connecting to server... (waking cloud backend)');
+  }, 2500);
+  const hardTimeout = setTimeout(() => controller.abort(), 8000);
+
+  try {
+    let res = await fetch(`${apiBase}/products`, { signal: controller.signal });
+    clearTimeout(slowTimer);
+    clearTimeout(hardTimeout);
+    showServerWarmupBanner(false);
+
+    // If relative /api failed on live site, attempt direct Render backend
+    if (!res.ok && apiBase === '/api') {
+      try {
+        const fallbackRes = await fetch('https://amalstores.onrender.com/api/products');
+        if (fallbackRes.ok) res = fallbackRes;
+      } catch (_) {}
+    }
+    if (!res.ok) return null;
+    const json = await res.json();
+    if (json && json.success && Array.isArray(json.data) && json.data.length > 0) {
+      console.log(`[FreshCart API] Dynamically loaded ${json.data.length} products from ${apiBase}/products (${json.source})`);
+      return json.data;
+    }
+  } catch (err) {
+    clearTimeout(slowTimer);
+    clearTimeout(hardTimeout);
+    showServerWarmupBanner(false);
+    console.warn('[FreshCart API] Backend not reachable/timed out, using offline catalog:', err.message);
+  }
+  return null;
+}
 
 // ── Boot ──────────────────────────────────────────────────────────────
 async function init() {
@@ -2125,44 +2166,36 @@ async function verifyOtpAndPlaceOrder() {
   }
   if (!currentPendingOrderData) return;
 
-  // 4-Digit PIN Generation: Keep confirmation PIN as 4 digits
+  // 1. Generate 4-digit secret confirmation PIN
   const confirmationPin = Math.floor(1000 + Math.random() * 9000).toString();
   currentPendingOrderData.confirmationPin = confirmationPin;
   currentPendingOrderData.pin = confirmationPin;
 
-  // Attempt placing order on backend API first
+  // 2. Instant Local Order Placement (Zero Waiting on Cold Starts)
   let order = null;
-  try {
-    const apiBase = window.API_BASE_URL || _API;
-    const res = await fetch(`${apiBase}/orders`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(currentPendingOrderData),
-    });
-    if (res.ok) {
-      const json = await res.json();
-      if (json && json.success && json.data) {
-        order = {
-          ...json.data,
-          id: json.data.orderId || json.data.id,
-          confirmationPin: json.data.confirmationPin || json.data.pin || confirmationPin,
-          pin: json.data.confirmationPin || json.data.pin || confirmationPin,
-        };
-        console.log('[FreshCart API] Order placed successfully via Backend API:', order);
-      }
+  if (window.AURA_DB) {
+    try {
+      order = AURA_DB.placeOrder(currentPendingOrderData);
+    } catch (e) {
+      console.warn('[Checkout] Local DB placement warning:', e);
     }
-  } catch (err) {
-    console.warn('[FreshCart API] Failed to connect to order API, falling back to local DB:', err.message);
-  }
-
-  // Fallback to local DB if backend was unreachable
-  if (!order && window.AURA_DB) {
-    order = AURA_DB.placeOrder(currentPendingOrderData);
   }
 
   if (!order) {
-    showToast('Failed to create order. Please try again.', 'error');
-    return;
+    order = {
+      id: 'ORD-' + Math.floor(100000 + Math.random() * 900000),
+      pickupCode: 'PK-' + Math.floor(100 + Math.random() * 900),
+      pin: confirmationPin,
+      confirmationPin: confirmationPin,
+      customerName: currentPendingOrderData.customerName || 'Shopper',
+      phone: currentPendingOrderData.phone || '',
+      pickupSlot: currentPendingOrderData.pickupSlot || 'Instant Express',
+      pickupLocation: currentPendingOrderData.pickupLocation || 'Station 01 — Store Counter Bay A',
+      items: currentPendingOrderData.items || [],
+      totalAmount: currentPendingOrderData.totalAmount || 0,
+      status: 'Received',
+      timestamp: new Date().toISOString()
+    };
   }
 
   activeOrderId = order.id || order.orderId;
@@ -2177,6 +2210,7 @@ async function verifyOtpAndPlaceOrder() {
     } catch (e) {}
   }
 
+  // 3. Immediately clear cart and transition to Pickup Pass Modal (Instant UI Response)
   cart = [];
   syncCartLegacy();
   saveCart();
@@ -2184,6 +2218,45 @@ async function verifyOtpAndPlaceOrder() {
   showToast('🎉 In-Store Pickup Pass Confirmed!');
   renderPickupPass(order);
   checkActiveOrder();
+
+  // 4. Background Asynchronous Sync to Backend (Non-Blocking)
+  const apiBase = window.API_BASE_URL || _API;
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 8000);
+
+  fetch(`${apiBase}/orders`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      ...currentPendingOrderData,
+      orderId: order.id,
+      pickupCode: order.pickupCode,
+      pin: confirmationPin,
+      confirmationPin: confirmationPin
+    }),
+    signal: controller.signal
+  })
+  .then(res => res.json())
+  .then(json => {
+    clearTimeout(timeoutId);
+    if (json && json.success && json.data) {
+      console.log('[FreshCart API] Background sync completed:', json.data);
+      if (json.data._id && window.AURA_DB) {
+        try {
+          const storedOrders = AURA_DB.getOrders();
+          const target = storedOrders.find(o => o.id === order.id || o.orderId === order.id);
+          if (target) {
+            target._id = json.data._id;
+            localStorage.setItem('aura_orders_v5', JSON.stringify(storedOrders));
+          }
+        } catch (_) {}
+      }
+    }
+  })
+  .catch(err => {
+    clearTimeout(timeoutId);
+    console.warn('[FreshCart API] Background sync note (order cached locally):', err.message);
+  });
 }
 
 // ── 4-DIGIT IN-STORE PICKUP PASS & QR CODE MODAL ──────────────────

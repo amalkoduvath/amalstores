@@ -20,6 +20,11 @@ const orderSchema = new mongoose.Schema(
       unique: true,
       index: true,
     },
+    orderRef: {
+      type: String,
+      default: function() { return this.orderId; },
+      index: true,
+    },
     pickupCode: {
       type: String,
       required: true,

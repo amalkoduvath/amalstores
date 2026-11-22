@@ -527,7 +527,7 @@ const AURA_DB = (() => {
 
     updateOrderStatus(orderId, newStatus) {
       const orders = this.getOrders();
-      const order = orders.find(o => o.id === orderId);
+      const order = orders.find(o => o.id === orderId || o._id === orderId || o.orderId === orderId);
       if (!order) return null;
 
       order.status = newStatus;
