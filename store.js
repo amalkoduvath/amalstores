@@ -50,7 +50,7 @@ const AURA_DB = (() => {
   // ─────────────────────────────────────────────────────────────────────────
 
   // ─── DEV MODE — set to false before sharing / deploying ──────────────────
-  const DEV_MODE = true;
+  const DEV_MODE = false;
   if (DEV_MODE) {
     console.group('%c🔑 AURA Admin Credentials [DEV MODE]', 'color:#22d3ee;font-weight:bold;font-size:14px;');
     console.log('%cGmail   :', 'color:#94a3b8;', ADMIN_GMAIL);
