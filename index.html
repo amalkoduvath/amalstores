@@ -1490,7 +1490,7 @@ async function fetchProductsFromBackend() {
   const slowTimer = setTimeout(() => {
     showServerWarmupBanner(true, 'Connecting to server... (waking cloud backend)');
   }, 2500);
-  const hardTimeout = setTimeout(() => controller.abort(), 8000);
+  const hardTimeout = setTimeout(() => controller.abort(), 30000);
 
   try {
     let res = await fetch(`${apiBase}/products`, { signal: controller.signal });
